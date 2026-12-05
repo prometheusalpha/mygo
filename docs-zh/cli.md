@@ -61,6 +61,20 @@ mygo install-skills [dir]
 
 该命令会覆盖捆绑的文件，例如 `mygo-maintenance/SKILL.md` 和 `mygo-maintenance/agents/openai.yaml`，这些文件的本地修改也会被覆盖。其他技能和额外的自定义文件会被保留。升级 CLI 后再次运行该命令，即可刷新这些指导内容。
 
+## mygo vet
+
+`mygo vet [dir]` 先运行 Go vet，再检查原生 UI 构建值的生命周期。
+目录默认为当前目录。生命周期规则见 [UI 迁移指南](ui/migration.md)。
+
+编辑器和 CI 可用 `mygo vet -json [dir]` 将两项检查的结果汇总为 stdout 上的
+一个 JSON 对象。`schemaVersion` 为 `1`。`go` 是 `go vet -json` 的非空报告数组，
+按 Go 包 ID 和分析器名称分组。诊断、分析器错误和建议修复保留 Go 工具链的格式。
+`nativeUI` 数组的每一项包含 `package`、`file`、`line`、`column` 和 `message`。
+行号和列号从 1 开始计数，列号以字节为单位，与 Go 源码位置一致。
+
+检查通过时，两个数组均为空。检查完成但发现问题时，仍会输出完整报告，退出码为 1。
+检查无法完成时，命令以状态码 1 退出，错误写入 stderr，此时 stdout 无报告。
+
 ## mygo dev
 
 ```
@@ -69,7 +83,7 @@ mygo dev [flags] [dir]
 
 开发应用，支持实时重载。它写出 TypeScript 客户端，运行配置中的 `devCommand`（例如 Vite 开发服务器），等待 `devUrl` 响应，然后构建一个开发版应用并启动它；这个应用加载 `devUrl`，而不是构建好的前端。没有 `devUrl` 时，应用从磁盘提供 `frontendDist`。
 
-对 Go 代码、配置、图标、资源或[消息目录](i18n.md)的更改会重新构建应用，重新生成 TypeScript 客户端和消息目录的函数，并重启应用：正在运行的构建先退出，新构建再启动，所以两者绝不会同时占用相同的文件、锁或 webview 配置。编译失败时，不会替换正在运行的应用。前端更改由开发服务器处理。退出应用或按 Ctrl+C 会结束 mygo dev（再按一次 Ctrl+C 可以不等应用退出），而 `App.Relaunch` 会用传给它的参数重启应用。
+对 Go 代码、配置、图标、资源或[消息目录](i18n.md)的更改会重新构建应用，重新生成 TypeScript 客户端和消息目录的函数，并重启应用：正在运行的构建先退出，新构建再启动，所以两者绝不会同时占用相同的文件、锁或 webview 配置。编译失败时，不会替换正在运行的应用。前端更改由开发服务器处理。退出应用或按 Ctrl+C 会结束 mygo dev（再按一次 Ctrl+C 可以不等应用退出），而 `App.Relaunch` 会用传给它的参数重启应用。在同一个会话中，每次构建的窗口都会回到上一次构建的窗口所在的位置，保持原来的大小，以及最大化或全屏状态，所以放在另一块显示器上的窗口会留在那里：这适用于没有 [`StateKey`](windows.md#记住窗口的位置) 的窗口（有的窗口自己保存状态），按应用创建它们的顺序对应。如果窗口的代码要求的位置或大小与上一次构建不同，它会得到代码要求的位置和大小。
 
 在终端中，每个步骤会显示一个旋转指示器，说明当前在做什么，例如正在编译的 Go 包，随后显示这一步的耗时；开发服务器和应用打印的内容分别标记为 `web │` 和 `app │`，重新构建会列出发生变化的文件。像在 Vite 中一样，按一个键再按 Enter：`r` 重新构建并重启应用，`c` 清空控制台，`q` 退出，`h` 列出这些按键。`NO_COLOR` 关闭颜色；输出到文件或管道时，每个步骤占一行。
 
@@ -89,7 +103,7 @@ mygo dev [flags] [dir]
 | `-port` | 使用 `-web` 时，供应用使用的端口，或下一个空闲端口（默认：5174） |
 | `-open` | 使用 `-web` 时，在浏览器中打开应用（默认：true） |
 | `-lang` | 以某种语言运行应用，例如 `de` 或 `zh-Hant`，或伪区域设置 `en-XA` 或 `ar-XB`，但不改变应用保存的语言；见[尝试一种语言](i18n.md#试用一种语言) |
-| `-background` | 启动应用，并在每次重新构建后再次启动它，而不把它带到前台：它的窗口显示时不带焦点，直到你点击其中一个，这样你保存时编辑器仍保持焦点（Windows 上最大化的窗口仍会获得焦点） |
+| `-background` | 启动应用，并在每次重新构建后再次启动它，而不把它带到前台：它的窗口显示时不带焦点，直到你点击其中一个，这样你保存时编辑器仍保持焦点（Windows 上最大化的窗口仍会获得焦点）；在 macOS 和 Windows 上，窗口显示在你正在使用的应用后面，而不是盖在它上面 |
 
 ## mygo build
 
@@ -104,7 +118,7 @@ mygo build [flags] [dir]
 | 标志 | |
 |---|---|
 | `-platform` | 以逗号分隔的 `GOOS/GOARCH` 目标，例如 `darwin/universal,windows/amd64,linux/amd64`，或 `web`（默认：本机的） |
-| `-debug` | 保留开发功能，例如 Web 检查器和[原生 UI 的检查器](ui/inspector.md) |
+| `-debug` | 保留开发功能，例如 Web 检查器和[原生 UI 的检查器](ui/inspector.md)，并让 Android 的 APK 可调试（`adb shell run-as`、调试器），仍按发布版签名 |
 | `-o` | 输出目录（默认：配置中的 `out`） |
 | `-sign` | macOS 签名身份（默认：`macos.signingIdentity`） |
 | `-skip-build-command` | 不运行 `buildCommand` |
@@ -112,6 +126,8 @@ mygo build [flags] [dir]
 | `-skip-notarize` | 不公证，即使设置了 `macos.notarize` |
 | `-skip-installer` | 不制作 Windows 安装程序，也不为它们下载 NSIS（也不生成运行安装程序的 `install.ps1`） |
 | `-upload` | 用 `gh` 把安装程序和更新上传到该版本的 GitHub 草稿发布版本（`updates.github`），或上传到 `updates.s3` 的存储桶 |
+| `-version` | 构建的版本，代替配置中的 `version`，按发布版本的标签给出：`-version "$(git describe --tags)"`（会去掉它的前缀：`updates.tagPrefix`，否则是开头的 `v`） |
+| `-max-size` | 编译出的程序（可执行文件、Android 的库或浏览器的 WebAssembly，不包括 iOS 的归档）大于这么多 MB 时让构建失败，作为应用大小的预算（默认：无） |
 
 ## mygo generate
 
@@ -126,14 +142,16 @@ mygo generate [-o file] [dir]
 ## mygo i18n check
 
 ```
-mygo i18n check [dir]
+mygo i18n check [-generated] [dir]
 ```
 
 检查应用的[消息目录](i18n.md#检查消息目录)：它列出消息目录的错误，例如无法解析的消息或翻译中添加的参数，以及警告，例如缺少翻译，并在有错误时以状态 1 退出。
 
+在 CI 中使用 `-generated`，还会检查 `catalog_gen.go`，以及有前端的应用中配置的绑定文件旁的 TypeScript 消息模块。命令在内存中生成预期内容并进行比较，有文件缺失或过期时以状态 1 退出。
+
 ## mygo native
 
-与原生模块一样是实验性的：这些命令及其标志可能在任何发布版本中改变。这些命令用于[原生模块](native-modules.md)——用 Swift、Rust 或 Zig 实现的 Go 接口，按平台构建成一个库——以及包用 `ffi` 绑定的 C 库（[自己绑定一个 C 库](native-modules.md#自己绑定-c-库)）。`[module dir]` 默认为当前目录。
+与原生模块一样是实验性的：这些命令及其标志可能在任何发布版本中改变。这些命令用于[原生模块](native-modules.md)——用 Swift、Kotlin、Rust 或 Zig 实现的 Go 接口，按平台构建成一个库（在手机上随应用构建）——以及包用 `ffi` 绑定的 C 库（[自己绑定一个 C 库](native-modules.md#自己绑定-c-库)）。`[module dir]` 默认为当前目录。
 
 ### mygo native build
 
@@ -158,7 +176,7 @@ mygo native build [flags] [dir]
 mygo native new [-lang <languages>] <module name>
 ```
 
-在 `modules/<module name>` 中创建模块，或者在给出路径而不是名称时，在该路径创建：包含接口的 Go 包、为它生成的 Go 代码、一个 `AGENTS.md`，以及每种语言一个目录。`-lang` 接受以逗号分隔的语言：`swift`（默认）、`rust`、`zig`，或 `none`，表示只有 Go 部分。
+在 `modules/<module name>` 中创建模块，或者在给出路径而不是名称时，在该路径创建：包含接口的 Go 包、为它生成的 Go 代码、一个 `AGENTS.md`，以及每种语言一个目录。`-lang` 接受以逗号分隔的语言：`swift`（默认）、`kotlin`、`rust`、`zig`，或 `none`，表示只有 Go 部分。
 
 ### mygo native add
 
@@ -166,7 +184,7 @@ mygo native new [-lang <languages>] <module name>
 mygo native add <language> [module dir]
 ```
 
-为现有模块添加另一种语言（`swift`、`rust` 或 `zig`）的实现，生成每个入口点的工厂函数和返回“不支持”错误的方法，使模块立即可以构建。
+为现有模块添加另一种语言（`swift`、`kotlin`、`rust` 或 `zig`）的实现，生成每个入口点的工厂函数和返回“不支持”错误的方法，使模块立即可以构建。
 
 ### mygo native check
 
@@ -213,6 +231,7 @@ mygo keygen [flags]
 |---|---|
 | `CGO_ENABLED` | 未设置或为空时默认为 `0`；对于需要 cgo 的应用依赖，设为 `1`，包括在 `mygo dev`、`mygo build` 和 `mygo generate` 中 |
 | `MYGO_LDFLAGS` | `mygo build` 的构建所用的额外 `-ldflags`，加在它自己使用的 `-ldflags` 之后，例如 `-X example.com/app/internal/crash.DSN=…` 或 `-buildid=`；按引号外的空格拆分，和 `go build -ldflags` 的拆分方式一样 |
+| `GOFLAGS` | Go 的参数；`mygo build` 会把其中 `-tags=…` 的标签加到它自己的标签里，例如用 `-tags=mygo_nowebview` 构建[不含 WebView2](ui/windows.md#没有-webview) 的 Windows 应用 |
 | `MYGO_INSPECTOR` | `1` 让 `mygo build` 的生产构建保留[原生 UI 的检查器](ui/inspector.md)，默认的生产构建不含它 |
 | `MYGO_UPDATER_PRIVATE_KEY` | 用于为更新签名的私钥，供 `mygo build` 使用 |
 | `MYGO_WINDOWS_CERTIFICATE_PASSWORD` | `windows.certificate` 的密码，供 `mygo build` 使用 |

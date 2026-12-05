@@ -21,7 +21,8 @@ type TableColumn struct {
 	// Align aligns the content of its cells.
 	Align Align
 	// Sortable lets a click on the column's header sort the rows by it,
-	// with ListState.Sort or SortBy.
+	// with ListState.Sort or SortBy. Tab reaches the header too, which
+	// sorts on Enter or Space as on a click.
 	Sortable bool
 	// Fixed keeps the column where it is and as wide as it is: the user
 	// neither moves nor resizes it. It does not pin the column when the
@@ -168,7 +169,8 @@ type tableDrag struct {
 // reports the new layout once the user lets go, or once a double click
 // fits a column to its cells, for the app to save. Columns wider
 // than the table scroll sideways, the header with them. With s.Sort, a
-// click on the header of a Sortable column sorts the rows by it; with
+// click on the header of a Sortable column sorts the rows by it, as Enter
+// and Space do on the header Tab reached; with
 // s.SortBy, a Cmd-click or a Shift-click sorts by it after the others;
 // with s.HeaderMenu, the header has a context menu.
 //
@@ -194,7 +196,7 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 	t := c.theme
 	// The height of the header, and the least of the rows.
 	tableRow := t.Space(8)
-	table := coreColumn(c).Role(RoleTable).Focusable().Clip()
+	table := coreColumn(c).Role(RoleTable).Focusable().Clip().ColumnCount(len(columns))
 	table.widget = "Table"
 	if kind == treeTableList {
 		table.widget, table.role = "OutlineTable", RoleTree
@@ -202,6 +204,13 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 	table.flags |= flagOwnRing
 	if s == nil {
 		s = coreLocal(table, "rows", func() ListState { return ListState{} })
+	}
+	// With RowHeight the rows are as high as it says, every one, and
+	// their cells hold their content in the middle without the padding
+	// above and below that would keep a short row from shrinking.
+	cellPadY := t.Space(1.5)
+	if s.RowHeight > 0 {
+		cellPadY = 0
 	}
 	drag := coreLocal(table, "drag", func() tableDrag { return tableDrag{} })
 	if drag.fitted {
@@ -243,6 +252,8 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 	// (Frozen); known only when the columns have widths.
 	starts, frozenN, frozenW := tableGeometry(layout, columns, order)
 	s.frozenN, s.frozenW = frozenN, frozenW
+	s.focusCol, s.focusColOn = s.focusColNext, s.focusColNextOn
+	s.focusColNext, s.focusColNextOn = "", false
 	// fitting are the cells of the column fitting its cells.
 	var fitting []*node
 	var list *node
@@ -251,18 +262,44 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 	// of columns that all have widths, with VirtualColumns, once the list
 	// has a width, in the scroll it has now (a row built as the list lays
 	// out sees the scroll of that frame).
+	// The rows of a frame see the same scroll and width unless the list
+	// is laying out and moves them, so what was found for them is kept.
+	var win struct {
+		x, w   float32
+		lo, hi int
+		ok     bool
+	}
 	window := func() (vlo, vhi int, ok bool) {
-		if !s.VirtualColumns || starts == nil || list == nil || list.st.w <= 0 || table.rtl() {
+		if !s.VirtualColumns || starts == nil || list == nil || list.st.w <= 0 {
 			return 0, 0, false
 		}
-		x0 := float32(list.st.scrollX)
-		margin := list.st.w / 2
-		x0, x1 := x0-margin, x0+list.st.w+margin
+		x, w := float32(list.st.scrollX), list.st.w
+		if win.ok && win.x == x && win.w == w {
+			return win.lo, win.hi, true
+		}
+		margin := w / 2
+		x0, x1 := x-margin, x+w+margin
 		n := len(order)
 		vlo = frozenN + sort.Search(n-frozenN, func(i int) bool { return starts[frozenN+i+1] > x0 })
 		vhi = frozenN + sort.Search(n-frozenN, func(i int) bool { return starts[frozenN+i] >= x1 })
+		win.x, win.w, win.lo, win.hi, win.ok = x, w, vlo, vhi, true
 		return vlo, vhi, true
 	}
+	// kept are the columns a row builds out of the window, as a List keeps
+	// the rows it needs built: the cell of the Cursor, the one a drag of
+	// the choice started in, and the one holding the keyboard, which would
+	// lose it, or be skipped by Tab, were it to go.
+	kept := [3]int{-1, -1, -1}
+	if cellSel {
+		kept[0] = cur
+		if s.dragSel.on {
+			kept[1] = s.colIndex(s.dragSel.fromCol)
+		}
+	}
+	if s.focusColOn {
+		kept[2] = slices.IndexFunc(order, func(j int) bool { return columns[j].id() == s.focusCol })
+	}
+	keep := func(k int) bool { return k >= 0 && (k == kept[0] || k == kept[1] || k == kept[2]) }
 	// cells builds a row's cells, with fill building the content of each;
 	// a row of the body, windowed, builds only the columns in view, and
 	// blocks as wide as the others stand for them.
@@ -274,35 +311,44 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 				vlo, vhi, virt = l, h, true
 			}
 		}
-		before, after := false, false
-		gap := func(from, to int, key string) {
-			if to > from {
-				coreBox(c).Key(key).Width(starts[to] - starts[from]).Shrink(0).Role(RoleNone)
+		// A block as wide as a run of columns not built stands for it, where
+		// the run ends. Keyed by its side of the window and its place among
+		// those of the side, it stays the same element as the window moves.
+		run := -1
+		var gaps [2]int
+		flush := func(to int) {
+			if run >= 0 {
+				side := 0
+				if run >= vlo {
+					side = 1
+				}
+				coreBox(c).Key(gapKeys[side][gaps[side]]).Width(starts[to] - starts[run]).Shrink(0).Role(RoleNone)
+				gaps[side]++
+				run = -1
 			}
 		}
 		for k, j := range order {
-			if virt {
-				// A block for the columns before those built, and one for
-				// those after, where the first of each comes.
-				if k == vlo && !before {
-					before = true
-					gap(frozenN, vlo, "\x00before")
+			if virt && k >= frozenN && (k < vlo || k >= vhi) && !keep(k) {
+				if run < 0 {
+					run = k
 				}
-				if k == vhi && !after {
-					after = true
-					gap(vhi, len(order), "\x00after")
-				}
-				if k >= frozenN && (k < vlo || k >= vhi) {
-					continue
-				}
+				continue
 			}
+			flush(k)
 			col := &columns[j]
 			// Keyed by its column, a cell keeps its state as the columns
 			// move: a header being dragged keeps the press.
-			box := coreRow(c).Key(col.id()).Padding(t.Space(1.5), t.Space(2.5)).AlignItems(Center).Shrink(0).Clip().Role(role)
+			padY := t.Space(1.5)
+			if role != RoleColumnHeader {
+				padY = cellPadY
+			}
+			box := coreRow(c).Key(col.id()).Padding(padY, t.Space(2.5)).AlignItems(Center).Shrink(0).Clip().Role(role)
 			if role == RoleCell && col.RowHeader {
 				box.Role(RoleRowHeader) // naming its row
 			}
+			// Its place among all the columns, for assistive technology to
+			// pair it with its header as the ones not built leave a gap.
+			box.ColumnIndex(k + 1)
 			if w, ok := layout.width(col); ok {
 				box.Width(w)
 			} else {
@@ -313,7 +359,7 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 				// scrolling under it, which it hides with the color its row
 				// shows.
 				box.Sticky().Start(starts[k])
-				box.styleFn = frozenStyle(t)
+				box.styleFn = frozenStyle(t, k == 0)
 			}
 			switch col.Align {
 			case Center:
@@ -343,8 +389,13 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 				box.checked = 1 + int8(b2f(on))
 				style := s.CellsStyle
 				bg, fg := c.accent(t), t.AccentText
-				if style.Cell != Transparent {
+				switch {
+				case style.Cell != Transparent:
 					bg = style.Cell
+				case !c.row.f.emphasized():
+					// In gray with the text's own color without the
+					// focus, as a chosen row.
+					bg, fg = t.SurfacePressed, Transparent
 				}
 				if style.CellText != Transparent {
 					fg = style.CellText
@@ -352,10 +403,17 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 				switch {
 				case !on && !at, box.FocusWithin():
 				case on && at:
-					// The border in the text's color, on the cell's own.
-					box.Background(bg).TextColor(fg).DrawOver(cursorBorder(table, fg))
+					// The border in the text's color, on the cell's own;
+					// it shows only while the table has the focus.
+					box.Background(bg).DrawOver(cursorBorder(table, fg))
+					if fg != Transparent {
+						box.TextColor(fg)
+					}
 				case on:
-					box.Background(bg).TextColor(fg)
+					box.Background(bg)
+					if fg != Transparent {
+						box.TextColor(fg)
+					}
 				case at:
 					// The border in the block's own color, the accent
 					// without one.
@@ -366,14 +424,15 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 					box.DrawOver(cursorBorder(table, border))
 				}
 			}
+			if s.VirtualColumns && role == RoleCell && box.FocusWithin() {
+				s.focusColNext, s.focusColNextOn = col.id(), true
+			}
 			if drag.fit != "" && drag.fit == col.id() {
 				fitting = append(fitting, box)
 			}
 			boxes = append(boxes, box)
 		}
-		if virt && !before {
-			gap(frozenN, vlo, "\x00before")
-		}
+		flush(len(order))
 		return boxes
 	}
 	table.Children(func() {
@@ -413,14 +472,17 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 		list.flags |= flagScrollX
 		list.rowMinW = least
 		// The table's Scrollbars and KeepScrollbars are its rows'.
-		list.barsFrom = table
-		head.followX = list
+		list.barsFrom = refTo(table)
+		head.followX = refTo(list)
 		buildList(c, list, table, s, n, func(i int) {
 			row := coreRow(c).MinHeight(tableRow).AlignItems(Stretch)
+			if s.RowHeight > 0 {
+				row.MinHeight(0).Height(s.RowHeight)
+			}
 			// The list's element holding the row is the row.
 			row.Role(RoleNone)
 			if s.Header != nil && s.Header(i) {
-				row.Padding(t.Space(1.5), t.Space(2.5)).AlignItems(Center).Background(t.Surface).FontWeight(600)
+				row.Padding(cellPadY, t.Space(2.5)).AlignItems(Center).Background(t.Surface).FontWeight(600)
 				row.Children(func() { cell(i, 0) })
 				return
 			}
@@ -443,6 +505,7 @@ func table(c *context, s *ListState, columns []TableColumn, n int, cell func(row
 	})
 	if id := drag.fit; id != "" {
 		table.colFit = &tableFit{id: id, cells: fitting, layout: layout, drag: drag, rt: c.rt}
+		table.special = true // it fits its columns as it lays out
 	}
 	table.DrawOver(func(p *Painter, r Rect) {
 		if table.FocusVisible() {
@@ -465,13 +528,15 @@ func tableHeader(c *context, table, h *node, j int, s *ListState, drag *tableDra
 	sorts, choosesAll := s.sorts() && col.sortable(), col.RowHeader && s.choosesCells()
 	if sorts || choosesAll {
 		h.flags |= flagClickable | flagHover
+		// The hover first: a pinned header then composites it, if it is
+		// translucent, over what shows behind.
 		pinned := h.styleFn
 		h.styleFn = func(h *node) {
-			if pinned != nil {
-				pinned(h)
-			}
 			if h.Hovered() {
 				h.bg = t.SurfaceHover
+			}
+			if pinned != nil {
+				pinned(h)
 			}
 		}
 	}
@@ -485,6 +550,16 @@ func tableHeader(c *context, table, h *node, j int, s *ListState, drag *tableDra
 		})
 	}
 	if sorts {
+		// A header that sorts is a button to the keyboard too, as WAI-ARIA's
+		// sortable table has it: Tab reaches it, and Enter or Space sorts
+		// by it as a click does, which the table's Enter leaves to it. The
+		// ring goes inside it, which the header row clips. A click leaves
+		// the focus with the table, as it always did, for the keys moving
+		// the choice and typing a row's name.
+		h.Focusable().FocusRingOffset(-t.focusRingWidth())
+		if rt := c.rt; rt.focused == h.id && !rt.focusVisible {
+			table.focus(false)
+		}
 		h.sort = 0
 		if at, descending := s.sortPlace(col); at >= 0 {
 			h.sort = 1
@@ -505,7 +580,14 @@ func tableHeader(c *context, table, h *node, j int, s *ListState, drag *tableDra
 		}
 		if drag.moving {
 			moveColumn(c, s, drag, heads, order, columns)
-			h.Left(drag.dx).Background(t.SurfacePressed).Opacity(0.9)
+			// A pinned header is held by its sticky inset, which Left would
+			// replace: it follows the pointer by a transform instead.
+			if h.sticky {
+				h.Translate(drag.dx, 0)
+			} else {
+				h.Left(drag.dx)
+			}
+			h.Background(t.SurfacePressed).Opacity(0.9)
 		}
 	} else if drag.id == id && !held {
 		// Released: a click, unless it moved the column, which the
@@ -799,6 +881,14 @@ func (e *node) Selected(on bool) *node {
 	return e
 }
 
+// gapKeys are the keys of the blocks standing for the columns not built, by
+// the side of the window they are on and their place there: at most three
+// columns are kept built out of it, which split a side into four runs.
+var gapKeys = [2][4]string{
+	{"\x00gap0", "\x00gap1", "\x00gap2", "\x00gap3"},
+	{"\x00gap4", "\x00gap5", "\x00gap6", "\x00gap7"},
+}
+
 // tableGeometry returns where each column of order starts in a row, with
 // one more for the row's end, or nil unless every column has a width; and
 // how many columns at the start are pinned (Frozen) and how wide they are
@@ -828,18 +918,44 @@ func tableGeometry(layout *TableLayout, columns []TableColumn, order []int) (sta
 
 // frozenStyle is the styleFn of a pinned cell: it takes the background of
 // the nearest element around it that has one, or the theme's, for the cells
-// scrolling under it not to show through.
-func frozenStyle(t *Theme) func(*node) {
+// scrolling under it not to show through. A background that is itself
+// translucent (a selected or hovered row) is composited over the ones
+// behind it, down to an opaque one: taken as it is, it would let the cells
+// under the pinned one show through. The first of them, at the start of its
+// row, takes the row's corners there (RoundRows), which its own square
+// background would cover.
+func frozenStyle(t *Theme, first bool) func(*node) {
 	return func(e *node) {
-		if e.bg != Transparent {
-			return
-		}
-		for p := e.parent; p != nil; p = p.parent {
-			if p.bg != Transparent {
-				e.bg = p.bg
-				return
+		if first && e.parent != nil {
+			r := e.parent.radius
+			if e.rtl() {
+				e.radius[1], e.radius[2] = r[1], r[2]
+			} else {
+				e.radius[0], e.radius[3] = r[0], r[3]
 			}
 		}
-		e.bg = t.Background
+		if e.bg != Transparent && e.bg.A == 255 {
+			return
+		}
+		var buf [4]Color
+		layers := buf[:0]
+		if e.bg != Transparent {
+			layers = append(layers, e.bg)
+		}
+		base := t.Background
+		for p := e.parent; p != nil; p = p.parent {
+			if p.bg == Transparent {
+				continue
+			}
+			if p.bg.A == 255 {
+				base = p.bg
+				break
+			}
+			layers = append(layers, p.bg)
+		}
+		for i := len(layers) - 1; i >= 0; i-- {
+			base = layers[i].Over(base)
+		}
+		e.bg = base
 	}
 }

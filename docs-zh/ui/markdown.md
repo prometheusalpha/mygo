@@ -123,6 +123,24 @@ app.md.OnLink = func(url string) {
 }
 ```
 
+`AnchorBlock` 找到锚点所指的块，用于 `Anchor`，以及视图自己跟随的指向 `#an-anchor` 的链接：传入视图的文稿（参见[解析器](#解析器)）和不带 `#` 的锚点，它返回该块的索引，或返回 -1，按该 slug 查找标题，与没有它时一样。笔记应用可以按 ID 跳到一个块，比如 Obsidian 的 `[[note#^block-id]]` 跳到以 `^block-id` 结尾的段落：
+
+```go
+app.md.AnchorBlock = func(d *parser.Document, name string) int {
+	if !strings.HasPrefix(name, "^") {
+		return -1 // a heading's slug
+	}
+	for i := 1; i < d.Len(); i++ {
+		if d.Block(i).Kind == parser.Paragraph && strings.HasSuffix(strings.TrimSpace(d.Lines(i)), " "+name) {
+			return i
+		}
+	}
+	return -1
+}
+```
+
+列表项按它所在的行滚动到视野中，表格的行或单元格则滚动整个表格。文稿属于视图：只读取它，不要修改它。
+
 `LinkIcon` 在链接文本的开头放一个图标，由目标地址和周围文本的大小决定：一个像 `InlineMath` 那样生成的盒子，点击效果与该链接相同，并停留在它第一个词所在的行上。作为文本、HTML 和 Markdown 复制时，它都不产生内容。当它返回 false 时，链接没有图标；仍在流式传入的链接也暂时没有。链接从 `Theme.Link` 获取颜色：
 
 ```go
@@ -139,11 +157,42 @@ app.md.LinkIcon = func(dest string, size float32) (markdown.InlineObject, bool) 
 }
 ```
 
+`LinkColor` 按目标地址为链接文本着色，返回 true 时用它给出的颜色代替 `Theme.Link`：比如聊天应用把引用来源显示成弱化的颜色，作为旁注；文档阅读器用颜色区分站外链接和站内链接。提及、引用和代码链接同样适用，悬停时链接照常显示下划线；仍在流式传入的链接要等目标地址完整后才着色，此前保持 `Theme.Link`。视图每次构建时都会为显示的每个链接调用它，因此只应查询应用手头已有的数据；它的返回值变化时，段落会随之更新：
+
+```go
+app.md.LinkColor = func(dest string) (ui.Color, bool) {
+	return ui.Hex("#6b7280"), app.isCitation(dest)
+}
+```
+
+`LinkIcon` 的图标颜色由它的 `Draw` 决定，上例用的是 `Theme.Link`。若要与 `LinkColor` 着色的链接一致，就用 `LinkColor` 为同一目标地址给出的颜色绘制图标。颜色变化的段落会重新构建，并再次请求它的图标。
+
 图像在 `LoadImage` 加载它们之前会显示描述文字，加载在各自的 goroutine 上进行；如果没有它，图像就一直只是描述文字，因为视图自身不会从网络加载任何内容。`FileImages(dir)` 加载一个目录中的文件。仅由图像组成的段落按它们原本的大小显示，最宽不超过视图。
 
 ```go
 app.md.LoadImage = markdown.FileImages(filepath.Dir(app.path))
 ```
+
+## 任务列表
+
+任务列表的项（`- [ ]` 和 `- [x]`）显示复选框，它们只表示任务是否已完成。`OnTask` 让它们成为应用的控件，比如笔记应用在笔记文件中勾掉一项任务：点击复选框，或在它拥有焦点时按 Space 或 Enter，会以该任务在视图源文本中的行号（从 1 起）和请求的状态调用它。复选框始终显示源文本所写的状态，因此由应用写入这一改动，并把新文本交给视图：
+
+```go
+app.md.OnTask = func(line int, checked bool) {
+	lines := strings.SplitAfter(app.note, "\n")
+	mark := "[ ]"
+	if checked {
+		mark = "[x]"
+	}
+	l := lines[line-1]
+	i := strings.Index(l, "[") // the item's check box, after its marker
+	lines[line-1] = l[:i] + mark + l[i+3:]
+	app.note = strings.Join(lines, "")
+	app.save()
+}
+```
+
+行号指交给该视图的 Markdown 中的行：在另一个视图的块中构建的视图，比如代码块中的 Markdown，要在行号上加上该块的行（[`SourceLine`](#代码)）。
 
 ## 代码
 
@@ -170,6 +219,18 @@ app.md.CodeBlock = func(c *ui.Context, b *markdown.CodeBlockView) {
 }
 ```
 
+`SourceLine` 是块在视图源文本中开始的行，从 1 起：它的起始围栏，或缩进代码的第一行。围栏代码块代码的第 k 行是源文本的第 `SourceLine()+k` 行，因此把块构建为其中 Markdown 的视图时，可以把该视图的任务按它们在源文本中的行交给外层视图的 `OnTask`：
+
+```go
+app.md.Code = map[string]func(*ui.Context, *markdown.CodeBlockView){
+	"tasks": func(c *ui.Context, b *markdown.CodeBlockView) {
+		start := b.SourceLine()
+		app.inner.OnTask = func(line int, checked bool) { app.md.OnTask(start+line, checked) }
+		markdown.View(c, b.Code(), &app.inner)
+	},
+}
+```
+
 ## 数学和 HTML
 
 `$$` 与 `$$`、`\[` 与 `\]` 或 `\(` 与 `\)` 之间的数学公式以代码字体显示 TeX 源码，支持语言模型常用的写法；启用 `ExtDollarMath` 扩展后也支持 `$…$`，但表示金额的美元符号除外。`Math` 可自定义行间公式块，例如接入自己的渲染器；仍在流式传入的公式块会向 `Block` 标记为 `Open`，因此可先显示 TeX 源码，等闭合后再渲染。
@@ -188,6 +249,28 @@ app.md.InlineMath = func(tex string, size float32) (markdown.InlineObject, bool)
 
 原始 HTML 显示为文本，这样回复就无法隐藏任何内容。在文本中，模型所写的格式标签（`<b>`、`<i>`、`<u>`、`<s>`、`<code>`、`<kbd>`、`<mark>`、`<sub>`、`<sup>` 和 `<br>`）会生效；`HTML` 构建 HTML 块，例如用于 `<details>` 或 `<think>`。
 
+## 前置元数据
+
+文稿开头的元数据（`---` 行之间的 YAML，或 `+++` 行之间的 TOML）由 `ExtFrontmatter` 扩展读取。`Default` 不包含它：一段以分隔线开头、后面又有一条分隔线的回复并不是前置元数据。
+
+```go
+app.md.EnableFrontmatter()
+```
+
+围栏单独占据文稿的第一行和后面的某一行，闭合围栏与开头的相同。没有闭合围栏时就没有前置元数据，这些行按 CommonMark 的方式读取。
+
+视图将它显示为一个可折叠的代码块，起初是折叠的，元数据按 YAML 或 TOML 高亮：不会把它解析为两者之一，因此列表、嵌套映射和多行的值都按原样显示。`EnableFrontmatter` 在设置选项时启用该扩展及其可折叠视图，并保留其他扩展（未设置任何扩展时使用 `Default`）。只在 `Options.Extensions` 中加入 `parser.ExtFrontmatter` 会读取元数据并隐藏这个块；只解析或隐藏元数据的应用不会链接可折叠的界面。无论哪种方式，`Block` 都可以改为按你的需要构建它，依据块的 `Info`（`yaml` 或 `toml`）和 `Lines`（围栏之间的元数据）。要读取元数据，应在加载源文本时解析一次，而不是在每帧都会运行的 `Block` 中解析：
+
+```go
+d := parser.New(parser.Default | parser.ExtFrontmatter)
+d.Set(src)
+if d.Len() > 1 && d.Block(1).Kind == parser.Frontmatter {
+	meta := parseYAML(d.Lines(1)) // 用你选择的 YAML 库
+}
+```
+
+`Stream` 在闭合围栏所在的行完整之前，按 CommonMark 的方式显示这些行，因此流式传入的前置元数据会短暂显示为一条分隔线和一个标题。
+
 ## 样式
 
 视图的外观与窗口一致，使用窗口的字体和颜色。`Theme` 用来设置要改的部分，其余部分采用 `DefaultTheme` 针对窗口主题的值，因此只设置一个字段的主题只会改变一件事：
@@ -205,7 +288,7 @@ app.md.Theme = &markdown.Theme{
 }
 ```
 
-主题可设置字体、代码字体及其行高；文本、次要文本、链接、粗体文本和代码的颜色；代码字号；块与列表项之间的间距；各级标题的字号、字重、颜色、间距和分隔线；列表缩进；引用块的竖条和文本；代码块的背景、边框、圆角、内边距和语法高亮配色（`editor.Theme`）；表格的线条、表头、条纹、内边距和最大列宽；高亮文本；以及复选框。长度以 em 为单位，即字号的倍数，因此主题会随字号缩放。`LinkWeight` 设置链接文本的最小字重，让灰度打印或色盲读者等无法仅靠颜色区分链接的场合也能辨认链接。
+主题可设置字体、代码字体及其行高；文本、次要文本、链接、粗体文本和代码的颜色；代码字号；块与列表项之间的间距；各级标题的字号、字重、颜色、间距和分隔线；列表缩进；引用块的竖条和文本；代码块的背景、边框、圆角、内边距和语法高亮配色（`editor.Theme`）；表格的线条、表头、条纹、内边距和最大列宽；高亮文本；以及复选框。长度以 em 为单位，即字号的倍数，因此主题会随字号缩放。`LinkWeight` 设置链接文本的最小字重，让灰度打印或色盲读者等无法仅靠颜色区分链接的场合也能辨认链接。`CodeSize` 是代码块的字号，默认 0.875 em；`InlineCodeSize` 是行内代码相对周围文本的字号，为 0 时取 `CodeSize`，因此主题可以让段落中的代码与代码块的字号不同。
 
 `Block` 替换任何块的显示方式：每个块都会先询问它，当它返回 true 时由它构建，使用文稿的块和行内元素（参见[解析器](#解析器)）：
 
@@ -222,7 +305,7 @@ app.md.Block = func(c *ui.Context, d *parser.Document, i int) bool {
 
 ## 辅助功能
 
-标题是相应层级的标题，列表及其项是列表和列表项，链接是链接，表格是包含行、列标题和单元格的表格，任务项是复选框（无论是否勾选），图像是按描述命名的图像，代码块是按语言命名的组，并带有复制代码按钮。
+标题是相应层级的标题，列表及其项是列表和列表项，链接是链接，表格是包含行、列标题和单元格的表格，任务项是复选框（无论是否勾选），图像是按描述命名的图像，代码块是按语言命名的组，并带有复制代码按钮。任务的复选框是只读的；设置 `OnTask` 后，它以任务的文本命名，可获得焦点；辅助功能按下它时，会像点击一样请求另一种状态。
 
 ## 解析器
 
@@ -241,6 +324,8 @@ html := d.HTML()
 ```
 
 块和行内元素以扁平切片保存，按文稿顺序排列，每项包含其在源文本中的字节范围（`Start` 和 `End`），以及所有子元素之后的索引（`Next`）。`Inlines` 首次调用时才解析相应块的行内元素。`New(ext)` 可指定不同于 `Default` 的扩展组合，`SetStreaming` 则像 `Stream` 一样补全末尾语法。
+
+按 GitHub 规范，`HTML` 会转义那些浏览器会一直读到结束的原始标签——`title`、`textarea`、`style`、`xmp`、`iframe`、`noembed`、`noframes`、`script` 和 `plaintext`——于是把文档当 HTML 复制出去时，其中的 `<script>` 到粘贴它的地方仍是文本。这就是 cmark-gfm 的 tagfilter，即 `ExtTagFilter` 扩展，`GFM` 及其包含的 `Default` 都启用了它；`New(ext &^ parser.ExtTagFilter)` 则按原样写出原始 HTML。其他原始 HTML，例如标签上的事件处理器，仍然是 HTML。
 
 它通过 CommonMark 0.31.2 规范的全部 652 个示例以及 GitHub 扩展的示例，对那些在其他解析器中很慢的输入也能保持线性时间，和 cmark 一样，并且不依赖标准库之外的任何东西。
 

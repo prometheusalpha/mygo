@@ -93,13 +93,17 @@ ui.TextArea(c, &app.notes).Height(160)
 A `TextInput` too narrow for its text keeps the caret in view while it has
 the focus, and shows the start of its text without it.
 
-`TextRanges` colors runs of the text, and sets their weight, in the frames
-that call it, as a message field shows the mentions in what is typed:
+`TextRanges` styles runs of the text in the frames that call it, as a
+message field tags the mentions in what is typed:
 
 ```go
 in := ui.TextAreaBase(c, &app.draft).Lines(1, 8)
 for _, m := range mentions(app.draft) {
-	in.TextRanges(ui.TextRange{Start: m.start, End: m.end, Color: m.color, Weight: 600})
+	in.TextRanges(ui.TextRange{
+		Start: m.start, End: m.end, Color: m.color, Weight: 600,
+		Background: t.Surface, Radius: 4, PaddingX: 5,
+		BorderWidth: 1, BorderColor: t.Border,
+	})
 }
 ```
 
@@ -117,8 +121,21 @@ in.TextRanges(
 )
 ```
 
+`Background`, `Radius`, `BorderWidth`, `BorderColor` and `PaddingX` style
+an inline box. Where ranges overlap, the box comes from the last range
+that supplies a visible fill, a visible border or positive padding. A
+range draws its box as one, as CSS draws an inline box with
+`box-decoration-break: slice`: other ranges coloring or weighting runes
+inside it don't split it, its padding, border and rounded corners are only
+at its start and end, and where a line or paragraph breaks inside it, it
+goes on to the next line, open on that side. Ranges side by side draw a
+box each. Horizontal padding takes room when the line wraps and is
+included in the caret and selection geometry. Editing and copying use the
+same text you bound to the input.
+
 A password shows none. While an input method composes, its text sits
-unstyled at the caret and the ranges keep their style around it.
+unstyled at the caret and the ranges keep their style around it; inside a
+range's box, it shows in the box.
 
 A text area is at least a few lines high and grows with its text; given a
 height, it scrolls within it, with the wheel and a scroll bar, and keeps
@@ -130,6 +147,18 @@ scrolls, as a message field grows with what is typed:
 ui.TextArea(c, &app.draft).Lines(1, 8)
 ```
 
+A text area wraps its lines at its width. `NoWrap` keeps each line whole
+instead, broken only where the text has a newline, for text that holds an
+item a line, as a list of URLs, a fragment of a configuration file or a
+snippet of code. A line wider than the area scrolls sideways, with the
+touchpad, Shift and a mouse's wheel, and a horizontal scroll bar, and the
+caret stays in view as the user types, moves it, or drags a selection past
+a side:
+
+```go
+ui.TextArea(c, &app.urls).NoWrap().Height(160)
+```
+
 A text area lays out only the paragraphs in view and keeps their layouts
 until they change, so that it holds texts of hundreds of thousands of
 lines, as a log or a source file, and stays as quick to type in.
@@ -137,7 +166,7 @@ lines, as a log or a source file, and stays as quick to type in.
 ## Editing
 
 Text inputs edit as the platform's text fields do: selection with the
-pointer (a double click selects a word, a triple click a line), with Shift
+pointer (a double click selects a word, a triple click a paragraph), with Shift
 and the arrows, and by words and lines with the platform's keys; undo and
 redo; cut, copy and paste, also from the Edit menu's roles; and a context
 menu of the editing commands. They take text composed with input methods,
@@ -145,8 +174,11 @@ which see the text around the caret, so that press and hold, Japanese
 conversion and predictions work as in other apps. The keys typed while an
 input method composes are its own, as Enter choosing a candidate or Escape
 giving the composition up: they submit nothing, press no shortcut and
-close no dialog. `Composing` reports whether it composes, its text not yet
-in the string.
+close no dialog. Each platform's input method takes them before the app
+does, and a `Tester` takes them as it does, so `Compose` then `Key` shows
+what users get. Chords with Ctrl or Command that the input method leaves
+go to shortcuts as at any time. `Composing` reports
+whether it composes, its text not yet in the string.
 
 The input keeps the text being edited, its selection and its undo history
 from frame to frame; setting the string from elsewhere replaces the text.

@@ -116,6 +116,11 @@ type Options struct {
 	// from where it thinks it is, would land elsewhere, as the server's
 	// screen would show to the next client attaching.
 	ResizeByConn bool
+	// NoExitMessage leaves out the dim line the terminal writes on its
+	// screen when the program ends, "[Process exited]" ("[Disconnected]"
+	// with Conn), for an app that says so itself or closes the view.
+	// OnExit, Done and ExitCode are the same either way.
+	NoExitMessage bool
 
 	// Font is the font of the text: the system's monospaced font at 13
 	// DIPs when zero.
@@ -239,12 +244,12 @@ type Options struct {
 	// OpenLink takes what a Command+click (Control+click elsewhere)
 	// opens: a hyperlink (OSC 8), a URL printed as text, or, only with
 	// OpenLink set, a file path printed as text (absolute, ~/, ./ or ../,
-	// one with a slash, or a file name with an extension), as printed, a
-	// :line:col suffix included; a relative one is the program's, as of
-	// Dir. It runs on the main thread and reports whether it opened the
-	// link; a hyperlink or a URL it leaves, or every one when it is nil,
-	// opens with the system (Context.OpenURL), and a path it leaves does
-	// nothing.
+	// one with a slash, a Windows one from its drive, as D:\dev\main.go,
+	// or a file name with an extension), as printed, a :line:col suffix
+	// included; a relative one is the program's, as of Dir. It runs on
+	// the main thread and reports whether it opened the link; a hyperlink
+	// or a URL it leaves, or every one when it is nil, opens with the
+	// system (Context.OpenURL), and a path it leaves does nothing.
 	OpenLink func(link string) bool
 	// OnPaste sees a paste of the clipboard (ActionPaste's keys, a Paste
 	// menu item, a secondary click with RightClickPaste) before the
@@ -912,7 +917,7 @@ func (t *Terminal) ended() {
 		t.code.Store(int64(code))
 	}
 	t.mu.Lock()
-	if t.term != nil && !t.closed {
+	if t.term != nil && !t.closed && !t.opts.NoExitMessage {
 		msg := "[Process exited]"
 		if code := t.code.Load(); code != 0 {
 			msg = fmt.Sprintf("[Process exited with code %d]", code)

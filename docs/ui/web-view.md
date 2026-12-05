@@ -66,10 +66,9 @@ schemes included: show third-party or user-supplied HTML in an
 [untrusted page](../frontend.md#untrusted-pages) (`PageOptions.Untrusted`),
 or from an origin it does not trust, see [trust](../frontend.md#trust).
 
-Make a web view once, as a window, not in the view: the view only shows
-it. One the view does not build hides and keeps its page, so a view of tabs
-builds the web view of the tab shown, and switching back finds the page
-where it was.
+Keep a web view in app state when its page should outlive the element
+that shows it. A web view that the view does not build hides and keeps
+its page, so switching back to a tab finds the page where it was.
 
 ```go
 if app.tab == "docs" {
@@ -77,6 +76,25 @@ if app.tab == "docs" {
 } else {
 	ui.WebView(c, app.changelog).Grow(1)
 }
+```
+
+For a preview that lives with its owning element, make the web view once
+in a `ui.Local` initializer. `WebView.Close` calls `Destroy`, so the local
+web view closes when that element goes. Keep the owning element built with
+`Hidden(true)` to hide the web view and keep its page.
+
+```go
+preview := ui.Column(c).Fill().Hidden(app.previewHidden)
+web := ui.Local(preview, "web", func() *mygo.WebView {
+	v, err := win.NewWebView(mygo.WebViewOptions{URL: "/preview"})
+	if err != nil {
+		log.Print(err)
+	}
+	return v
+})
+preview.Children(func() {
+	ui.WebView(c, *web).Grow(1)
+})
 ```
 
 ## Its box
@@ -92,8 +110,10 @@ the page only inside them. Scroll containers and clips around it cut it
 as they cut any element, and a web view scrolled out of view hides.
 `Opacity` fades the page with the element, as a page of a `Router` fading
 in does: the page blends over what is painted under the element. With
-nothing painted there, as in a transparent window, the page does not fade:
-the system's web view has no opacity of its own that MyGo sets.
+nothing painted there, as in a transparent window, MyGo fades the page
+itself, so it fades over what is behind the window too. A panel painted
+through, as a flyout's fading over a parent window left live, is painted
+there: the page blends with it, and fades no more.
 
 ```go
 ui.WebView(c, app.preview).Height(320).Radius(12).Border(1, t.Border)

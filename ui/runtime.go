@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -66,6 +67,10 @@ type host interface {
 	// regional formats; they cost nothing.
 	locale() string
 	region() i18n.Region
+	// textSystem returns the text system the window's frames shape and
+	// paint in: a Tester's window has one of its own, so Testers run in
+	// parallel, and the other windows share the process's.
+	textSystem() *text.System
 	// rightToLeft reports whether the window is laid out right to left,
 	// as its language reads.
 	rightToLeft() bool
@@ -103,6 +108,11 @@ type host interface {
 // the view function, lays them out, paints them and routes input to the
 // elements of the last frame. Main thread only, except where noted.
 type engine struct {
+	// corners returns the radius, in DIPs, the window's frames are cut to
+	// where the system does not round its corners
+	// (surface.Conn.ContentCorners), 0 while they are square. nil for
+	// every other window.
+	corners func() float64
 	// inlineRects is placeInline's scratch, kept from frame to frame.
 	inlineRects []text.Rect
 	// byPosition holds the keys whose press stood for its physical key
@@ -112,7 +122,7 @@ type engine struct {
 	epoch           uint64
 	parts           []any
 	public          *Context
-	arena           *elementOwner
+	elemOwner       *elementOwner
 	handleChecks    bool
 	afterInputs     []inputAction
 	afterBuild      []func() // run once the view is built (onBuilt)
@@ -154,8 +164,11 @@ type engine struct {
 	// afterInputs whose containers are still building.
 	waitingInputs, waitingActions []int
 
-	// measured are the last spans laid out outside elements (richParams).
-	measured     [8]measuredSpans
+	// measured are the last spans laid out outside elements, a ring made
+	// by the first (richSpans), and measuredAt the entries by their
+	// fingerprints.
+	measured     []measuredSpans
+	measuredAt   map[uint64]int32
 	nextMeasured int
 	paths        paths
 	// pathClips are the masks of the paths clips were cut to lately, by
@@ -195,8 +208,8 @@ type engine struct {
 	// journal keeps the built values of the fields written after the
 	// build (journal.go).
 	journal journal
-	// built are the states the pass being built looked up (lookState), in
-	// the order it did, and nbuilt how many of states it built: endPass
+	// built are the states the pass being built built a node for
+	// (buildState), in the order it did, and nbuilt how many of them: endPass
 	// forgets the input of those alone, and prune looks for states to
 	// forget only when the pass built fewer than there are, so that what
 	// a frame costs after its view built follows what it built, not
@@ -206,6 +219,9 @@ type engine struct {
 	built      []*state
 	nbuilt     int
 	builtCheck map[*state]bool // checkBuilt's
+	// builtSnap is what the view built, the checkBuilt of the tests: its
+	// own of the engine's, as Testers check their frames in parallel.
+	builtSnap *builtSnapshot
 	// targetsBuilt is the frame and pass that last made an element a
 	// native drop target (DropData, DataDragOver): syncDropFormats looks
 	// for their formats only when they are this frame's last pass.
@@ -293,14 +309,17 @@ type engine struct {
 	observeBuf []uint64
 
 	// trans are the transitions of the elements given one, by ID
-	// (transition.go): exitsBuilt tells that the last frame built elements
-	// with an Exit or flying with a Match, whose arena the next frame
-	// keeps to copy those that go, laidW and laidH are the size the last
-	// frame was laid out at, and byID maps a frame's elements, for the
-	// copies going. overlayExits tells that the last frame had elements
+	// (transition.go); overlayExits tells that the last frame had elements
 	// with an Exit in the overlay layer, or copies leaving it: the next
-	// builds the layer, though nothing else does, for them to leave in.
+	// builds the layer, though nothing else does, for them to leave in,
+	// and laidW and laidH are the size the last frame was laid out at.
 	trans map[uint64]*transition
+	// loose are the nodes of the elements that took a node of their own,
+	// another element of the pass having their key, and those of the
+	// elements that took the node their identity kept, and those kept as
+	// the element showed (readsAsShown): they go back to the pool at the
+	// end of the first frame in which nothing keeps them (finish).
+	loose []*node
 	// matches moves the elements of a Transition's Match, once one has
 	// one (match.go).
 	matches matcher
@@ -309,13 +328,16 @@ type engine struct {
 	// paints counts the frames painted, those painting the last frame's
 	// elements again included.
 	paints uint64
+	// paintFrames counts the frames that paint, built or painting the
+	// last frame's elements again, however many times each paints
+	// (scaleWatch).
+	paintFrames uint64
 	// posed are the elements of the last frame built with a pose
 	// (AnimatePose), parents first.
 	posed        []*node
 	exitsBuilt   bool
 	overlayExits bool
 	laidW, laidH float32
-	byID         map[uint64]*node
 	// going are animateExits' copies going, in order, and holding the
 	// elements appearing that wait for them (AfterExits).
 	going   []exit
@@ -328,6 +350,10 @@ type engine struct {
 	// it.
 	dirOverride uint8
 	dupKeys     map[uint64]bool
+	lateKeys    map[uint64]bool
+	// outsideRows are the elements that asked RowClicked or
+	// RowDoubleClicked outside a row, reported once each.
+	outsideRows map[uint64]bool
 	warnings    []string
 	// strict makes mistakes found while building panic, as duplicate keys
 	// do in a Tester.
@@ -348,7 +374,10 @@ type engine struct {
 	pressure      float32
 	buttons       uint8
 	pressureMoved bool
-	hover         []uint64
+	// touchIn follows the fingers on a touchscreen, nil until a view asks
+	// about them (Element.Touches).
+	touchIn fingerInput
+	hover   []uint64
 	// chain is a buffer for the elements under the pointer.
 	chain       []uint64
 	pressed     *state
@@ -383,10 +412,17 @@ type engine struct {
 	listDrag    func(rt *engine)
 	cellClick   func(f *listFrame, x, y float32, mods Modifiers)
 	cellInBlock func(f *listFrame, x, y float32) bool
+	// listEnds are the lists whose EndReached the frame calls once laid
+	// out, through reachListEnds, set as the first is queued.
+	listEnds      []*ListState
+	reachListEnds func(rt *engine)
 	// pressDragger is the element around the one pressed that drags a
 	// value, which takes the press as it moves (dragMove), or 0.
 	pressDragger uint64
 	focused      uint64
+	// spacePressed is the focused button that Space holds down, which
+	// it clicks as it goes up (keySpacePress), or 0.
+	spacePressed uint64
 	// texts are selectable paragraphs in build order; selection spans those
 	// of one Selectable container (textselection.go).
 	texts        []*state
@@ -430,6 +466,9 @@ type engine struct {
 	toastPass    int
 	// mods are the modifiers of the last pointer event.
 	mods Modifiers
+	// keyHandled tells that the last key down went to a handler, which
+	// acted on it, rather than to the text input keeping it to type.
+	keyHandled bool
 
 	consumed bool
 	// animating is set as a frame builds when something moves, for another
@@ -444,7 +483,10 @@ type engine struct {
 	// what moves or what changed, waits for the window to show, and shown
 	// is when some of it last showed again (SurfaceShown); input tells
 	// that an event other than a frame's came since the last frame built.
+	// aheadDone tells that the frame asked for the next ahead, or found
+	// it should not (frameAhead).
 	animating  bool
+	aheadDone  bool
 	repainting bool
 	repaintAt  time.Time
 	redraw     bool
@@ -517,9 +559,21 @@ type engine struct {
 	cursor    Cursor
 	// ime is the text input state the host has, and base the rune of the
 	// focused editor its text starts at.
-	ime struct {
+	// bouncing lists the containers springing back from past their ends, and
+	// bounceAt is when they last moved; barsFadeAt until when indicators show.
+	bouncing []uint64
+	// lastPointerTouch says the last pointer event was a finger's.
+	lastPointerTouch bool
+	dev              *devState
+	caught           []uint64
+	bounceAt         time.Time
+	barsFadeAt       time.Time
+	ime              struct {
 		state platform.TextInputState
 		base  int
+		// show counts the fingers that pressed the input with the focus,
+		// each of which asks for the on-screen keyboard.
+		show uint32
 	}
 	// drag is the value being dragged within the window.
 	drag        *valueDrag
@@ -535,6 +589,9 @@ type engine struct {
 	commitPage uint64
 	// commitHidden is set while commit is inside a Hidden element.
 	commitHidden bool
+	// commitFade is how opaque the elements being committed are, with what
+	// is inside them: what the painter fades them by as it paints them.
+	commitFade float32
 	// announcements are the texts for assistive technology to read out
 	// (Context.Announce).
 	announcements []string
@@ -576,6 +633,23 @@ type engine struct {
 	labels     []labelNode
 	tips       tooltips
 	scrollDrag scrollDrag
+	// touch is the finger on a touch screen, flinging the content it
+	// flung as it lifted (touch.go).
+	touch touchPan
+	// touchText is the handles of the selection, for fingers; keyboardWas
+	// the keyboard's inset as the last frame laid out.
+	touchText   touchText
+	keyboardWas float64
+	// edgeBack is the Router a gesture takes back, as the frame built it,
+	// and backSent what the surface was last told of taking back.
+	edgeBack *Router
+	backSent bool
+	// stack is what shows the pages of a Router as the system's stack of
+	// screens (router_stack.go).
+	stack routerStack
+	// swipeRouter is the Router a gesture is taking back, or giving up on.
+	swipeRouter *Router
+	flinging    fling
 	// wheeling are the elements of the scroll containers that the notches
 	// of a mouse wheel scroll smoothly (glideWheels).
 	wheeling []uint64
@@ -631,6 +705,10 @@ type shortcutReg struct {
 	// made serial-th in its pass: the overlay made last is on top.
 	overlay bool
 	serial  int32
+	// yields marks a key an element takes only where a control inside it
+	// does nothing with it (yieldingShortcut): a button, link or menu
+	// button holding the focus inside it clicks or opens on it instead.
+	yields bool
 	// retried marks a key delivered, or left unrouted, in the frame after
 	// the one it came to (settleKeys): it is not retried again.
 	retried bool
@@ -647,14 +725,24 @@ type keyEvent struct {
 }
 
 func newRuntime(view func(*context), h host) *engine {
-	rt := &engine{view: view, host: h, text: textSystem(), states: map[uint64]*state{}, windowFocused: true}
+	// A phone's host sets the environment after the package's variables
+	// took it. Read, not kept: Recorders and Testers are made on many
+	// goroutines at once.
+	statsThreshold, statsOn := frameStatsThreshold, frameStatsOn
+	if !statsOn {
+		statsThreshold, statsOn = frameStatsSetting(os.Getenv("MYGO_FRAME_STATS"))
+	}
+	rt := &engine{view: view, host: h, text: h.textSystem(), states: map[uint64]*state{}, windowFocused: true}
+	if c, ok := h.(*windowHost); ok && c.conn != nil {
+		rt.corners = c.conn.ContentCorners
+	}
 	rt.c.rt = rt
 	rt.owner = weak.Make(rt)
-	rt.arena = &elementOwner{rt: rt}
+	rt.elemOwner = &elementOwner{rt: rt}
 	rt.public = &Context{rt: rt, services: Services{owner: rt.owner}}
 	rt.handleChecks = developmentHandles
-	if frameStatsOn {
-		rt.stats = newFrameStats(frameStatsThreshold)
+	if statsOn {
+		rt.stats = newFrameStats(statsThreshold)
 	}
 	return rt
 }
@@ -708,35 +796,41 @@ func (rt *engine) runFrame() {
 	rt.c.titleBar = rt.titleBar()
 	rt.c.vibrancy = rt.host.vibrancy()
 	rt.text.BeginFrame()
+	rt.paintFrames++
+	rt.paths.large = rt.paths.large[:0]
+	rt.paths.switching, rt.paths.spill.last = false, false
 	rt.gen = rt.text.Generation()
 	rt.painted = [3]float32{w, h, scale}
 	rt.animating, rt.repainting, rt.repaintAt = false, false, time.Time{}
+	rt.aheadDone = false
 	rt.repaintRate, rt.repaintFull, rt.untracked = 0, false, false
 	rt.routeKeys()
 	rt.glideWheels(now)
+	if touch := touchFuncs.Load(); touch != nil {
+		touch.frame(rt, now)
+	}
 	rt.glideSnaps(now)
-	if rt.drag != nil {
+	if d := rt.drag; d != nil {
+		// A copy of the source as it first showed, for the frames that
+		// build it no more.
+		if d.elem != nil && d.ghost == nil && !d.native {
+			d.ghost = dragGhost(d.elem)
+		}
 		// The source's element is this frame's, if it builds one.
-		rt.drag.elem = nil
+		d.elem = nil
 	}
 	rt.dragScroll()
 	rt.scrollTextSelection()
 	if rt.listDrag != nil {
 		rt.listDrag(rt)
 	}
+	rt.frameAhead()
 	// What the scrolls since the last frame bring under the pointer
 	// hovers as the view builds.
 	rt.hoverScrolled()
 
-	if rt.exitsBuilt {
-		// The last frame's elements stay as they are while this one builds,
-		// for copies of those that go with an exit transition.
-		rt.c.chunks, rt.c.spare = rt.c.spare, rt.c.chunks
-		rt.c.dirty, rt.c.spareDirty = rt.c.spareDirty, rt.c.dirty
-		rt.c.used = rt.c.dirty
-	}
-
 	// The elements are built anew: their journal goes.
+
 	rt.journal.reset()
 	focused := rt.focused
 	// An event handled while building (a click, an edit) may change what
@@ -755,7 +849,10 @@ func (rt *engine) runFrame() {
 		}
 		rt.nextRegs = rt.nextRegs[:0]
 		clear(rt.kept)
-		rt.c.reset(now, appW, h)
+		clear(rt.tips.pending)
+		rt.tips.pending = rt.tips.pending[:0]
+		rt.stack.router = nil // the pass's Router tells
+		rt.c.reset(now, appW, rt.insp.contentHeight(w, h))
 		rt.view(&rt.c)
 		if rt.closing {
 			// The view closed the window, as a close button does: the
@@ -766,6 +863,7 @@ func (rt *engine) runFrame() {
 		if d := rt.menu.drawn; d != nil && d.edit && rt.drawsMenus() {
 			menusInWindow.drawEditMenu(rt)
 		}
+		rt.buildTooltips(&rt.c)
 		if rt.overlayExits {
 			// Copies of the elements gone from the layer leave in it
 			// (animateExits), empty as it is otherwise: it lets the
@@ -777,6 +875,10 @@ func (rt *engine) runFrame() {
 		}
 		if rt.insp.open {
 			rt.buildInspector(&rt.c, appW, w, h)
+			rt.buildTooltips(&rt.c)
+			if ov := rt.c.overlay; ov != nil && ov.parent == nil {
+				rt.c.root.add(ov)
+			}
 		}
 		rt.applyAllInputs()
 		rt.runAfterBuild()
@@ -796,11 +898,12 @@ func (rt *engine) runFrame() {
 			break
 		}
 	}
-	if rt.zoomChanged {
-		// Zoomed in the last pass: laid out at the new size, and built
-		// at it in the next frame.
+	if nw, nh, ns := rt.size(); rt.zoomChanged || nw != w || nh != h || ns != scale {
+		// Zoomed in the last pass, or the view resized its native host:
+		// lay out and paint at the current size. Rebuild next frame for
+		// views that read Context.Size while building.
 		rt.zoomChanged = false
-		w, h, scale = rt.size()
+		w, h, scale = nw, nh, ns
 		appW = rt.insp.contentWidth(w)
 		rt.c.titleBar = rt.titleBar()
 		rt.painted = [3]float32{w, h, scale}
@@ -809,6 +912,10 @@ func (rt *engine) runFrame() {
 	if rt.withinRead && rt.focused != focused {
 		rt.animating = true
 	}
+	// What the view's build animates (a transition, a pose, a scroll's
+	// glide that the build started) asks for its frame before the layout,
+	// the paint and the present take their time.
+	rt.frameAhead()
 	if rt.stats != nil {
 		rt.stats.passes = rt.pass + 1
 	}
@@ -823,8 +930,14 @@ func (rt *engine) runFrame() {
 	}
 	rt.stats.lap(phaseBuild)
 	rt.insp.lap(0)
-	layoutTree(root, appW, h)
+	if touch := touchFuncs.Load(); touch != nil {
+		touch.insetRoot(rt, root)
+	}
+	layoutTree(root, appW, rt.insp.contentHeight(w, h))
 	rt.measureFit(root)
+	if touch := touchFuncs.Load(); touch != nil {
+		touch.extendScrolls(rt, root, h)
+	}
 	if checkBuilt != nil {
 		checkBuilt(rt, builtLaidOut)
 	}
@@ -862,7 +975,7 @@ func (rt *engine) runFrame() {
 	for try := 0; try < 2 && rt.text.Full(); try++ {
 		// The glyph atlas filled up and left some out: make room, keeping
 		// what the frame draws, and paint it again.
-		rt.text.MakeRoom()
+		rt.makeRoom(try == 1)
 		rt.paint(root, w, h, scale)
 	}
 	if checkBuilt != nil {
@@ -870,7 +983,10 @@ func (rt *engine) runFrame() {
 	}
 	rt.stats.lap(phasePaint)
 	rt.insp.lap(2)
+	rt.syncStack()
+	rt.frameAhead() // what moved in the layout, as a drop target under a scroll
 	rt.host.present(&rt.scene)
+	rt.stackShown()
 	rt.placeWebViews()
 	rt.placeNativeGlass()
 	// The window hit-tests its maximize button in its own DIPs.
@@ -897,6 +1013,11 @@ func (rt *engine) runFrame() {
 		h.announced = append(h.announced, rt.announcements...)
 	}
 	rt.announcements = rt.announcements[:0]
+	if len(rt.listEnds) > 0 {
+		// After the frame, as its layout found them: what they load shows
+		// in the frames after.
+		rt.reachListEnds(rt)
+	}
 	rt.next()
 	if rt.viewMoved {
 		// What a view read of whether an element is in view (watchView)
@@ -915,11 +1036,35 @@ func (rt *engine) runFrame() {
 	// than what it was over as the press began, in the frame this asks
 	// for.
 	rt.rehover(true)
+	rt.retarget()
 	rt.armTimer()
 	rt.showMenu()
 	rt.c.finish()
-	clear(rt.byID)
 	rt.stats.end(rt)
+}
+
+// frameAhead asks for the next frame as soon as this one knows it needs
+// one, rather than once it was presented (next), while some of the window
+// shows, where the surface asks the display for frames late
+// (platform.FrameAheadSurface): the frame after comes at the display's
+// next refresh even when this one takes most of one. The frame asks as it
+// starts, for what moved since the last (a fling, a glide, a snap), as
+// the view asks for frames while it builds (Context.AnimationFrame), once
+// the build is done, for what else the build started moving, and before
+// it presents; once a frame. next asks for it again, which the surface
+// coalesces; rt.animating, once set, stays set to the frame's end, so this
+// asks for no frame that next would not.
+func (rt *engine) frameAhead() {
+	if !rt.inFrame || rt.aheadDone || !rt.animating {
+		return
+	}
+	rt.aheadDone = true
+	if rt.host.occluded() {
+		return
+	}
+	if a, ok := rt.host.(interface{ frameAhead() bool }); ok && a.frameAhead() {
+		rt.host.requestFrame()
+	}
 }
 
 // now returns the time, which a Tester sets (clock).
@@ -1096,6 +1241,9 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 	start := time.Now()
 	rt.c.now = rt.frameTime()
 	rt.text.BeginFrame()
+	rt.paintFrames++
+	rt.paths.large = rt.paths.large[:0]
+	rt.paths.switching, rt.paths.spill.last = false, false
 	rt.repainting, rt.repaintAt = false, time.Time{}
 	// What the last frame painted outside Draw callbacks that asked to be
 	// painted again, as a content transition, moves only painted whole.
@@ -1110,7 +1258,7 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 		rt.paint(root, w, h, scale)
 	}
 	for try := 0; try < 2 && rt.text.Full(); try++ {
-		rt.text.MakeRoom()
+		rt.makeRoom(try == 1)
 		rt.paint(root, w, h, scale)
 	}
 	if checkBuilt != nil {
@@ -1125,9 +1273,32 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 	rt.stats.end(rt)
 }
 
+// makeRoom prepares a recovery paint. On the last try, a still-full
+// coverage atlas needs the whole paths to draw as tiles: the allocation
+// that failed may be a tile, icon or glyph, not another whole path mask.
+func (rt *engine) makeRoom(last bool) {
+	ps := &rt.paths
+	switching := ps.switching || ps.crowded < rt.paints
+	if last && switching && len(ps.large) > 0 && rt.text.MaskFull() {
+		ps.switching = true
+		ps.crowded = rt.paints + pathCrowdedPaints
+		// Cached tiles can strand room in lasting shelves that new tiles
+		// cannot use. Release them when switching from whole masks, but
+		// keep their compacted layout once paths already draw as tiles.
+		rt.text.Unkeep(ps.large)
+	}
+	// What of the paths still finds no room in the last paint draws on
+	// the CPU (pathSpill).
+	ps.spill.last = last
+	rt.text.MakeRoom()
+}
+
 // endPass forgets the input the pass handled.
 func (rt *engine) endPass() {
 	rt.forgetInput()
+	if rt.touchIn != nil {
+		rt.touchIn.endPass(rt)
+	}
 	// Clicks the view gave its elements, which the next pass sees.
 	for _, id := range rt.clickLater {
 		if s := rt.states[id]; s != nil {
@@ -1200,6 +1371,10 @@ func (rt *engine) prune() {
 		if rt.pressLost != nil {
 			input, gone, x, y = rt.pressLost, true, rt.pressLostX, rt.pressLostY
 		}
+		if gone && rt.pressLost == nil && rt.draggingFrom(p.id) {
+			// It drags a value on: see below.
+			gone = false
+		}
 		if gone {
 			rt.endPress(input, x, y)
 			// A frame built anew for the press ended and what the handler
@@ -1217,6 +1392,12 @@ func (rt *engine) prune() {
 			break
 		}
 		if s.seen != rt.frame || s.pass != rt.pass {
+			if rt.draggingFrom(id) {
+				// The source of a value dragged within the window, as one
+				// in a view that went away: the press goes on dragging
+				// it, until it is let go of, to drop it.
+				continue
+			}
 			if !rt.keptAlive(s) {
 				if s.textAdapter != nil {
 					s.textAdapter.release()
@@ -1230,6 +1411,14 @@ func (rt *engine) prune() {
 				}
 				if rt.pressEnded == s {
 					rt.pressEnded = nil
+				}
+				// The node the element was built with goes back to the
+				// pool, unless something still keeps it (matches.go).
+				if n := s.node; n != nil {
+					s.node = nil
+					if !rt.keepsNode(n) {
+						rt.c.freeNode(n)
+					}
 				}
 				// Recycle the state itself, without keeping the editor,
 				// local resources or callbacks of the element that went.
@@ -1298,6 +1487,43 @@ func (rt *engine) checkBuilt() {
 // maxFree is how many pruned states the engine keeps for new elements.
 const maxFree = 256
 
+// keepsNode reports whether something still keeps the node n, which the
+// state that held it has given up: the matcher, which noted the element
+// it was built for (match.go).
+func (rt *engine) keepsNode(n *node) bool {
+	return rt.matches != nil && rt.matches.keeps(n)
+}
+
+// holdsNode reports whether something outside the frame keeps the node n:
+// a transition, whose copy goes with its Exit, or the matcher, which
+// noted the element it was built for. Unlike keepsNode it takes no
+// ownership: what asks only wants to know whether to leave the node be.
+func (rt *engine) holdsNode(n *node) bool {
+	if r := rt.trans[n.id]; r != nil && (r.elem == n || r.ghost == n) {
+		return true
+	}
+	return rt.matchesHolds(n)
+}
+
+// readsAsShown reports whether something reads the node n, which the
+// state st kept, as the element it was built for showed in the frame
+// before, after the element is built again: a transition whose Exit
+// copies it if the element goes, or a record the matcher kept
+// (matchRec.kept). The element built again for its identity is built in
+// another node, so that n stays as it showed. Both are of elements given
+// a Transition, which keep it in trec: the elements without one, most of
+// them, read no map.
+func (rt *engine) readsAsShown(st *state, n *node) bool {
+	r := st.trec
+	if r == nil {
+		return false
+	}
+	if r.elem == n && r.t.Exit != nil && rt.trans[n.id] == r {
+		return true
+	}
+	return rt.matches != nil && rt.matches.readsAsShown(n)
+}
+
 // keptAlive reports whether a state the frame did not build is in a page
 // that a Router keeps: one of its history, or inside one.
 func (rt *engine) keptAlive(s *state) bool {
@@ -1331,6 +1557,16 @@ func (rt *engine) requestFrame() {
 func (rt *engine) askBuild() {
 	rt.buildNext()
 	rt.buildAsked = true
+	// The surface may have been told of a lower rate for drawings that
+	// move slowly (pace): what asked for this frame, as the pointer
+	// moving onto an item of a menu, would wait for its next refresh,
+	// a tenth of a second at 8 frames a second. The frame comes at the
+	// display's rate, and those drawings tell their rate again as they
+	// paint.
+	if rt.paceRate != 0 {
+		rt.paceRate = 0
+		rt.host.setFrameRate(0)
+	}
 	rt.host.requestFrame()
 }
 
@@ -1388,7 +1624,7 @@ func (rt *engine) close() {
 	rt.focusFields = nil
 	for _, r := range rt.refs {
 		r.closed = true
-		r.requested = false
+		r.requested, r.selectAll = false, false
 	}
 	clear(rt.refs)
 	rt.refs = nil
@@ -1404,7 +1640,7 @@ func (rt *engine) close() {
 	rt.afterBuild = nil
 	clear(rt.inputs)
 	rt.inputs = nil
-	rt.arena.rt = nil
+	rt.elemOwner.rt = nil
 	rt.public.rt = nil
 	clear(rt.actions)
 	rt.actions = nil
@@ -1439,11 +1675,33 @@ func (rt *engine) dropFrame() {
 	clear(rt.pathClips)
 	c := &rt.c
 	c.parent, c.root, c.overlay = nil, nil, nil
-	c.chunks, c.spare = nil, nil
-	c.used, c.dirty, c.spareDirty = 0, 0, 0
+	c.chunks, c.chunkFree = nil, nil
+	c.splits = nil
+	// What the transitions keep of the elements that went is the pool's
+	// no more: the copies going, and the nodes the matcher noted.
+	for _, r := range rt.trans {
+		r.ghost, r.elem = nil, nil
+	}
+	rt.trans = nil
+	if rt.matches != nil {
+		rt.matches.drop()
+	}
+	if d := rt.drag; d != nil {
+		d.ghost, d.elem = nil, nil
+	}
+	// The states keep the node of the element they were built for, and
+	// with it what the element held: its bitmaps and the like.
+	for _, s := range rt.states {
+		s.node = nil
+	}
+	for _, s := range rt.free {
+		s.node = nil
+	}
 	clear(rt.states)
 	rt.free = nil
+	rt.loose = nil
 	rt.hits, rt.liftHits = nil, nil
+	rt.tips.pending = nil
 	rt.journal = journal{}
 	if checkBuilt != nil {
 		checkBuilt(rt, builtDropped)
@@ -1476,7 +1734,8 @@ func (rt *engine) commit(root *node, w, h float32) {
 	rt.glassPlaces = rt.glassPlaces[:0]
 	rt.maxButton = Rect{}
 	rt.focusOrder, rt.focusScopes = rt.focusOrder[:0], rt.focusScopes[:0]
-	rt.modal, rt.modalLayer, rt.commitScope, rt.commitPage = 0, 0, focusScope{}, 0
+	built := rt.modal
+	rt.modal, rt.modalLayer, rt.commitScope, rt.commitPage, rt.commitFade = 0, 0, focusScope{}, 0, 1
 	rt.observers = 0
 	if rt.groups == nil {
 		rt.groups = map[uint64]groupInfo{}
@@ -1486,6 +1745,12 @@ func (rt *engine) commit(root *node, w, h float32) {
 	// The window, which the inspector shares with the root.
 	full := Rect{0, 0, w, h}
 	rt.commitElement(root, full, false)
+	if rt.modal != built {
+		// The view was built with the dialog on top of the frame before
+		// (insideModal): build it again, for the window's shortcuts that
+		// waited behind the dialog gone, or that the new one makes wait.
+		rt.host.invalidate()
+	}
 	rt.liftHitsOver()
 	rt.inkStale = false
 	rt.arrangeFocus()
@@ -1500,7 +1765,10 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	savedHidden := rt.commitHidden
 	rt.commitHidden = savedHidden || e.hidden
 	saved, savedPage := rt.enterScope(e), rt.commitPage
-	defer func() { rt.commitScope, rt.commitPage, rt.commitHidden = saved, savedPage, savedHidden }()
+	savedFade := rt.commitFade
+	defer func() {
+		rt.commitScope, rt.commitPage, rt.commitHidden, rt.commitFade = saved, savedPage, savedHidden, savedFade
+	}()
 	s := e.st
 	if s == rt.pressed && s.input != nil && e.inputFn == nil {
 		// Another element took the place of the one pressed (prune), in
@@ -1515,10 +1783,20 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	if e.poseSet {
 		rt.samplePose(e)
 	}
+	// What the element fades by, with what its pose's Fade leaves, as the
+	// painter takes it: a web view noted under it shows none of its page
+	// where nothing of the element paints.
+	rt.commitFade *= e.fade()
 	e.world = e.transformAt(e.x, e.y)
+	var base scene.Affine
 	if e.parent != nil && e != e.c.overlay {
-		e.world = e.parent.world.Mul(e.world)
+		base = e.parent.world
+		if touch := touchFuncs.Load(); touch != nil && e.parent.scrolls() {
+			base = touch.contentStretch(base, e.parent)
+		}
+		e.world = base.Mul(e.world)
 	}
+	e.pinWorld = pinsOnly(e, base)
 	s.world = e.world
 	s.laidX, s.laidY = s.scrollX, s.scrollY
 	s.clips = e.flags&(flagClipX|flagClipY|flagScrollX|flagScrollY) != 0
@@ -1538,17 +1816,21 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 		clip = rt.lift()
 	}
 	s.x, s.y, s.w, s.h = e.x, e.y, e.w, e.h
+	// Its own text cut, unless hidden; text inside it adds to it as it
+	// commits below.
+	s.truncated = e.kind == kindText && e.tl != nil && e.tl.Truncated && !rt.commitHidden
 	if e.parent != nil {
 		s.parent = e.parent.id
 	} else {
 		s.parent = 0
 	}
 	s.flags = e.flags
-	s.rtl = e.rtl()
-	s.anchor = 0
-	if e.popover != nil {
-		s.anchor = e.popover.id
+	if s.fingersFrame != rt.frame && (s.refresh != nil || s.longPress) {
+		// What asked for them went, and this element has its place.
+		s.refresh, s.longPress = nil, false
 	}
+	s.rtl = e.rtl()
+	s.anchor = e.popover.id
 	if e.parent != nil && e.parent.st.flags&flagDisabled != 0 {
 		// Disabled with the element around it, which may have been
 		// disabled after building it, as a Fieldset.
@@ -1556,16 +1838,14 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	}
 	s.ignoreInput = e.ignoreInput || e.parent != nil && e.parent.st.ignoreInput
 	s.handleDoubleClick = e.handleDoubleClick
+	s.passClick = e.passClick
 	s.accessHidden = e.accessHidden || e.flags&flagInert != 0 || e.parent != nil && e.parent.st.accessHidden
 	s.accessDisabled = e.accessDisabled || e.parent != nil && e.parent.st.accessDisabled
-	s.activeDescendant = 0
-	if d := e.activeDescendant; d != nil {
-		s.activeDescendant = d.id
-	}
+	s.activeDescendant = e.activeDescendant.id
 	s.cursor, s.tip = e.cursor, e.tip
 	s.webView = e.webView
 	s.role, s.focusHighlights = e.role, e.focusHighlights
-	s.input, s.caret, s.takesText, s.noIME = e.inputFn, e.caret, e.takesText, e.noIME
+	s.input, s.caret, s.takesText, s.noIME, s.softKeys = e.inputFn, e.caret, e.takesText, e.noIME, e.softKeys
 	if s.observe = e.observeFn; s.observe != nil {
 		rt.observers++
 	}
@@ -1592,8 +1872,8 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 		s.contentW, s.contentH = e.contentW, e.contentH
 		s.barInset = e.barInset
 		source := e
-		if e.barsFrom != nil {
-			source = e.barsFrom
+		if b := e.resolve(e.barsFrom); b != nil {
+			source = b
 		}
 		if source.hiddenScrollbars&hideAllScrollbars != 0 {
 			barFlags = 0
@@ -1669,7 +1949,7 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 		rt.hits = append(rt.hits, hit{s, Rect{e.x, e.y, e.w, e.h}, e.flags})
 	}
 	label := e.label
-	if f := e.nameFrom; f != nil && (label == "" || e.labelledBy && f.nameOf() != "") {
+	if f := e.resolve(e.nameFrom); f != nil && (label == "" || e.labelledBy && f.nameOf() != "") {
 		label = f.nameOf() // an input, named by its field or its label
 	}
 	if (label != "" || e.kind == kindText) && !invisible {
@@ -1707,8 +1987,12 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	// Sticky ones are in the flow for the focus, and paint among the
 	// absolute ones, where their hits go.
 	// A child with a z-index moves its hits to where it paints.
-	if e.zOrder && e != e.c.overlay && zCommit != nil {
-		zCommit(rt, e, clip, invisible)
+	var zo *zOrdering
+	if e.zOrder && e != e.c.overlay {
+		zo = zByZ.Load()
+	}
+	if zo != nil {
+		zo.commit(rt, e, clip, invisible)
 	} else {
 		var stuckBuf [4][2]int
 		stuck := stuckBuf[:0]
@@ -1734,6 +2018,12 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	}
 	if lifting {
 		rt.lift()
+	}
+	if s.truncated && e.parent != nil && e != e.c.overlay {
+		// Text cut inside the element, as a button's label, cuts its own
+		// (Truncated); an overlay's popups are no part of what they are
+		// attached to.
+		e.parent.st.truncated = true
 	}
 	e.setInk(vis)
 	if e.hidden {
@@ -1827,3 +2117,69 @@ func (rt *engine) overScrollbar(id uint64) bool {
 // cursorUnknown is the cursor the engine last set while the pointer is
 // over a web view, whose page set another.
 const cursorUnknown Cursor = 255
+
+// extendUnderBottom has the scroll containers that reach the bottom of
+// what the window's insets leave go on under the inset at the bottom, as
+// UIKit's scroll views go under a floating tab bar and the home
+// indicator, and Android's under the gesture bar: their content scrolls
+// there, and as far again, for its end to come out from under it. What
+// does not scroll stays clear of it.
+func (rt *engine) extendUnderBottom(root *node, h float32) {
+	hs, ok := rt.host.(interface{ insets() platform.Insets })
+	if !ok {
+		return
+	}
+	in := hs.insets()
+	b := float32(in.Bottom)
+	if rt.zoomed() {
+		b /= rt.contentZoom
+	}
+	if b <= 0 {
+		return
+	}
+	edge := h - b
+	var walk func(e *node)
+	walk = func(e *node) {
+		for c := e.first; c != nil; c = c.next {
+			if c.flags&flagScrollY != 0 {
+				if c.y+c.h >= edge-0.5 && c.y+c.h <= edge+0.5 {
+					c.h += b
+					c.contentH += float64(b)
+					journalKeep(rt, &c.barInset)
+					c.barInset[2] += b
+				}
+				continue // what scrolls inside moves with it
+			}
+			walk(c)
+		}
+	}
+	walk(root)
+}
+
+// padInsets keeps the content out from under what covers the window's
+// edges, as a phone's bars, cutout and keyboard: the root takes them as
+// padding, while the window's background fills them.
+func (rt *engine) padInsets(root *node) {
+	h, ok := rt.host.(interface{ insets() platform.Insets })
+	if !ok {
+		return
+	}
+	in := h.insets()
+	if in.Bottom > rt.keyboardWas+40 {
+		// The keyboard came up: what it covers of the input in use shows.
+		rt.revealFocus()
+	}
+	rt.keyboardWas = in.Bottom
+	if in == (platform.Insets{}) {
+		return
+	}
+	z := float32(1)
+	if rt.zoomed() {
+		z = rt.contentZoom
+	}
+	journalKeep(rt, &root.pad)
+	root.pad[0] += float32(in.Top) / z
+	root.pad[1] += float32(in.Right) / z
+	root.pad[2] += float32(in.Bottom) / z
+	root.pad[3] += float32(in.Left) / z
+}

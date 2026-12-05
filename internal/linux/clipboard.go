@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64)
 
 package linux
 
@@ -25,6 +25,7 @@ var (
 	clipboardID                                        ptr
 	clipboardGeneration                                uint64
 	clipboardConnected                                 bool
+	clipboardChanged                                   func()
 )
 
 type gtkClipboardSource struct {
@@ -85,7 +86,20 @@ func initClipboardCallbacks() {
 			s.release()
 		}
 	})
-	cbClipboardOwner = purego.NewCallback(func(board, event, data ptr) { clipboardGeneration++ })
+	cbClipboardOwner = purego.NewCallback(func(board, event, data ptr) {
+		clipboardGeneration++
+		if clipboardChanged != nil {
+			clipboardChanged()
+		}
+	})
+}
+
+func (clipboard) WatchChanges(changed func()) (func(), error) {
+	// This signal is already needed to detect ownership changes during
+	// reads. Removing the watch leaves that lightweight guard connected.
+	clip()
+	clipboardChanged = changed
+	return func() { clipboardChanged = nil }, nil
 }
 
 func (s *gtkClipboardSource) release() {
@@ -228,6 +242,12 @@ func (c clipboard) ReadData(formats []transfer.Format) (transfer.Data, error) {
 		if generation != clipboardGeneration {
 			return transfer.Data{}, platform.ErrClipboardChanged
 		}
+		if f == transfer.FileList && targets[f] == targets[transfer.URIList] {
+			b = gtkURIFileList(b)
+			if len(b) == 0 {
+				continue
+			}
+		}
 		reps = append(reps, transfer.Bytes(f, b))
 	}
 	if len(reps) == 0 {
@@ -264,4 +284,17 @@ func (c clipboard) Close() {
 	if gtkClipboardCurrent != nil {
 		c.Clear()
 	}
+}
+
+// GTK uses the same URI target for files and links. Keep the regular URI
+// representation intact and derive the file-list representation separately.
+func gtkURIFileList(body []byte) []byte {
+	var files []string
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(line), "file:") {
+			files = append(files, line)
+		}
+	}
+	return []byte(strings.Join(files, "\r\n"))
 }
